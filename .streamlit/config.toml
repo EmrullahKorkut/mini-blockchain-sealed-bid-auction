@@ -1,0 +1,36 @@
+[theme]
+base = "light"
+primaryColor = "#1B1B1A"
+backgroundColor = "#F7F6F3"
+secondaryBackgroundColor = "#EFEDE8"
+textColor = "#1B1B1A"
+linkColor = "#1B1B1A"
+borderColor = "#E2DFD8"
+showWidgetBorder = true
+baseRadius = "6px"
+buttonRadius = "6px"
+font = "sans-serif"
+headingFont = "serif"
+codeFont = "monospace"
+baseFontSize = 16
+headingFontWeights = [500, 500, 500, 600, 600, 600]
+codeBackgroundColor = "#F1EFEA"
+greenColor = "#1E6B4A"
+greenBackgroundColor = "#E8F1EB"
+redColor = "#B42318"
+redBackgroundColor = "#FBEDEB"
+orangeColor = "#9A5B00"
+orangeBackgroundColor = "#FBF1DF"
+blueColor = "#2F4A6D"
+blueBackgroundColor = "#EDF1F6"
+
+[server]
+headless = true
+runOnSave = false
+maxUploadSize = 10
+
+[browser]
+gatherUsageStats = false
+
+[client]
+toolbarMode = "minimal"
