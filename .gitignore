@@ -1,5 +1,6 @@
 
 wallets.txt
+demo_wallets.txt
 *.key
 *.pem
 .env

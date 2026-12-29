@@ -89,9 +89,11 @@ def is_number(value) -> bool:
 
 
 def validate_rules(chain_txs: list, tx: dict, now: float = None) -> tuple:
-    """Yeni işlemin iş kurallarına uygunluğunu zincirin mevcut durumuna göre denetler.
-    Zaman olarak işlemin kendi (imzalayanın yazdığı) zamanı değil, düğümün saati kullanılır;
-    böylece geriye tarihli bir işlemle süresi dolmuş faza teklif sokulamaz."""
+    """Yeni işlemin iş kurallarına uygunluğunu zincirin o ana kadarki durumuna göre denetler.
+    `now`, işlemin gireceği (ya da girdiği) bloğun zaman damgasıdır. İşlemin kendi
+    (imzalayanın yazdığı) zamanı kullanılmaz; böylece geriye tarihli bir işlemle süresi
+    dolmuş faza teklif sokulamaz. Zaman zincirden geldiği için aynı zincir her doğrulamada
+    aynı sonucu verir."""
     now = time.time() if now is None else now
     auctions = build_auctions(chain_txs, now)
     tx_type = tx["type"]

@@ -8,13 +8,14 @@ import json
 import os
 import sys
 import tempfile
+import time
 import unittest
 from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from auction import CLOSED, COMMIT, REVEAL, build_auctions, compute_result, validate_rules  # noqa: E402
-from blockchain import Block, Blockchain, validate_blocks, verify_transaction  # noqa: E402
+from blockchain import Block, Blockchain, InvalidChainError, validate_blocks, verify_transaction  # noqa: E402
 from crypto_utils import (commitment_hash, generate_salt, merkle_root,  # noqa: E402
                           sha256_hex)
 from wallet import (Wallet, address_from_public_key, generate_private_key,  # noqa: E402
@@ -285,7 +286,8 @@ class TimedAuctionTests(ChainTestBase):
 
     def setUp(self):
         super().setUp()
-        self.clock = 1_000_000.0
+        # Sahte saat genesis bloğundan sonra başlar (blok zamanları geriye gidemez)
+        self.clock = self.chain.get_blocks()[0].timestamp + 1
         patcher = mock.patch("time.time", side_effect=lambda: self.clock)
         patcher.start()
         self.addCleanup(patcher.stop)
@@ -353,6 +355,144 @@ class TimedAuctionTests(ChainTestBase):
             payload = {"title": "X", "min_bid": 1, **extra}
             ok, _, _ = self.submit(self.creator.create_transaction("CREATE_AUCTION", f"B{i}", payload))
             self.assertFalse(ok, extra)
+
+    def test_replay_is_deterministic_over_time(self):
+        # Zincir, kurallar bloğun kendi zamanıyla kontrol edildiği için yıllar sonra da geçerlidir
+        self.commit(self.alice, 150)
+        self.clock += 61
+        self.reveal(self.alice, 150)
+        self.clock += 10_000_000
+        reloaded = Blockchain(self.ledger, rule_check=validate_rules)
+        self.assertTrue(reloaded.is_valid())
+
+    def test_late_commit_with_forged_block_time_detected(self):
+        # Saldırgan süre dolduktan sonraki bir zamanla bloğu kendisi kazarsa replay yakalar
+        tx = self.alice.create_transaction("COMMIT", "T1", {
+            "commitment_hash": commitment_hash("T1", self.alice.address, 150, "tuz")})
+        last = self.chain.blocks[-1]
+        forged = Block(last.index + 1, self.clock + 61, last.hash, [tx])
+        forged.mine()
+        reports = validate_blocks(self.chain.blocks + [forged], rule_check=validate_rules)
+        self.assertFalse(reports[-1]["ok"])
+        self.assertTrue(any("Kural ihlali" in e for e in reports[-1]["errors"]))
+
+
+class LedgerLoadTests(ChainTestBase):
+    """Defter yüklenirken zincir baştan doğrulanır; bozuk zincir kabul edilmez."""
+
+    def setUp(self):
+        super().setUp()
+        self.creator, self.alice = Wallet.create(), Wallet.create()
+        self.submit(self.creator.create_transaction("CREATE_AUCTION", "A1", {"title": "Saat", "min_bid": 100}))
+
+    def append_forged_block(self, tx, timestamp=None):
+        """Kurallar atlanarak, imzası ve PoW'u doğru bir blok doğrudan deftere eklenir."""
+        last = self.chain.blocks[-1]
+        block = Block(last.index + 1, last.timestamp + 1 if timestamp is None else timestamp, last.hash, [tx])
+        block.mine()
+        self.chain.blocks.append(block)
+        self.chain._save()
+
+    def test_valid_ledger_loads_with_rules(self):
+        reloaded = Blockchain(self.ledger, rule_check=validate_rules)
+        self.assertTrue(reloaded.is_valid())
+
+    def test_edited_ledger_file_rejected_on_load(self):
+        with open(self.ledger, encoding="utf-8") as f:
+            data = json.load(f)
+        data["blocks"][1]["transactions"][0]["payload"]["min_bid"] = 1
+        with open(self.ledger, "w", encoding="utf-8") as f:
+            json.dump(data, f)
+        with self.assertRaises(InvalidChainError) as ctx:
+            Blockchain(self.ledger, rule_check=validate_rules)
+        self.assertEqual(ctx.exception.reports[0]["index"], 1)
+
+    def test_rule_violation_in_ledger_rejected_on_load(self):
+        # İhale sahibinin kendi ihalesine teklifi: imza ve PoW geçerli, kural geçersiz
+        h = commitment_hash("A1", self.creator.address, 500, "tuz")
+        self.append_forged_block(self.creator.create_transaction("COMMIT", "A1", {"commitment_hash": h}))
+        # Yalnızca kriptografi bakılsaydı zincir "geçerli" görünürdü
+        self.assertTrue(all(r["ok"] for r in validate_blocks(self.chain.blocks)))
+        with self.assertRaises(InvalidChainError) as ctx:
+            Blockchain(self.ledger, rule_check=validate_rules)
+        self.assertTrue(any("Kural ihlali" in e for e in ctx.exception.reports[0]["errors"]))
+
+    def test_duplicate_commit_in_ledger_rejected(self):
+        h = commitment_hash("A1", self.alice.address, 150, "tuz")
+        self.assertTrue(self.submit(self.alice.create_transaction("COMMIT", "A1", {"commitment_hash": h}))[0])
+        self.append_forged_block(self.alice.create_transaction("COMMIT", "A1", {"commitment_hash": h}))
+        with self.assertRaises(InvalidChainError):
+            Blockchain(self.ledger, rule_check=validate_rules)
+
+    def test_block_time_going_backwards_detected(self):
+        h = commitment_hash("A1", self.alice.address, 150, "tuz")
+        tx = self.alice.create_transaction("COMMIT", "A1", {"commitment_hash": h})
+        self.append_forged_block(tx, timestamp=self.chain.blocks[-1].timestamp - 100)
+        reports = validate_blocks(self.chain.blocks)
+        self.assertTrue(any("zamanı" in e for e in reports[-1]["errors"]))
+
+
+class LedgerReloadTests(ChainTestBase):
+    """Uygulama çalışırken ledger.json dışarıdan değişirse yeniden okunur ve doğrulanır."""
+
+    def setUp(self):
+        super().setUp()
+        self.chain = Blockchain(self.ledger, rule_check=validate_rules)
+        self.creator = Wallet.create()
+        self.submit(self.creator.create_transaction("CREATE_AUCTION", "A1", {"title": "Saat", "min_bid": 100}))
+
+    def rewrite(self, change):
+        with open(self.ledger, encoding="utf-8") as f:
+            data = json.load(f)
+        change(data)
+        with open(self.ledger, "w", encoding="utf-8") as f:
+            json.dump(data, f)
+        os.utime(self.ledger, ns=(time.time_ns(), time.time_ns() + 1))   # değişiklik zamanı kesin farklı olsun
+
+    def test_own_writes_do_not_trigger_reload(self):
+        self.assertIsNone(self.chain.reload_if_changed())
+        self.assertEqual(self.chain.version, 0)
+
+    def test_valid_external_ledger_is_loaded(self):
+        # Başka bir düğüm/araç (ör. seed.py) geçerli yeni bir defter yazar
+        other = Blockchain(os.path.join(self.tmp.name, "other.json"), rule_check=validate_rules)
+        w = Wallet.create()
+        other.submit_transaction(w.create_transaction("CREATE_AUCTION", "B1", {"title": "Vazo", "min_bid": 5}),
+                                 validate_rules)
+        other.submit_transaction(w.create_transaction("CREATE_AUCTION", "B2", {"title": "Tablo", "min_bid": 5}),
+                                 validate_rules)
+        os.replace(other.ledger_path, self.ledger)
+        self.assertIsNone(self.chain.reload_if_changed())
+        self.assertEqual(self.chain.version, 1)
+        auctions = build_auctions(self.chain.all_transactions())
+        self.assertEqual(set(auctions), {"B1", "B2"})
+
+    def test_tampered_ledger_blocks_new_transactions(self):
+        self.rewrite(lambda d: d["blocks"][1]["transactions"][0]["payload"].update(min_bid=1))
+        self.assertIsInstance(self.chain.reload_if_changed(), InvalidChainError)
+        ok, msg, _ = self.submit(self.creator.create_transaction(
+            "CREATE_AUCTION", "A2", {"title": "X", "min_bid": 1}))
+        self.assertFalse(ok)
+        self.assertIn("doğrulanamadı", msg)
+        # Bozuk dosya bellekteki geçerli zincirin yerine geçmez
+        self.assertEqual(build_auctions(self.chain.all_transactions())["A1"]["min_bid"], 100)
+
+    def test_unreadable_ledger_reported(self):
+        with open(self.ledger, "w", encoding="utf-8") as f:
+            f.write("{bozuk json")
+        self.assertIsInstance(self.chain.reload_if_changed(), InvalidChainError)
+
+    def test_recovers_when_ledger_is_fixed(self):
+        with open(self.ledger, encoding="utf-8") as f:
+            good = f.read()
+        self.rewrite(lambda d: d["blocks"][1]["transactions"][0]["payload"].update(min_bid=1))
+        self.assertIsNotNone(self.chain.reload_if_changed())
+        with open(self.ledger, "w", encoding="utf-8") as f:
+            f.write(good)
+        os.utime(self.ledger, ns=(time.time_ns(), time.time_ns() + 2))
+        self.assertIsNone(self.chain.reload_if_changed())
+        self.assertTrue(self.submit(self.creator.create_transaction(
+            "CREATE_AUCTION", "A2", {"title": "X", "min_bid": 1}))[0])
 
 
 if __name__ == "__main__":

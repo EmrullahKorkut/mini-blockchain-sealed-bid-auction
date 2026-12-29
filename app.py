@@ -5,7 +5,6 @@ Denetim modu: http://localhost:8501/?audit=1
 """
 
 import copy
-import hashlib
 import html
 import json
 import os
@@ -17,7 +16,7 @@ import streamlit as st
 
 from auction import (CLOSED, COMMIT, NEXT_PHASE, REVEAL, build_auctions, check_reveal,
                      compute_result, validate_rules)
-from blockchain import Blockchain, validate_blocks
+from blockchain import Blockchain, InvalidChainError, validate_blocks
 from crypto_utils import commitment_hash, generate_salt, image_hash
 from wallet import Wallet, is_valid_private_key
 
@@ -106,8 +105,6 @@ h1 { font-size: 2.3rem !important; padding: 0 !important; }
 .muted { color: var(--muted); }
 .lead { color: var(--muted); font-size: 1.02rem; max-width: 560px; margin-top: .35rem; }
 .mono { font-family: "Source Code Pro", ui-monospace, monospace; font-size: .8rem; word-break: break-all; }
-.avatar { display: inline-block; width: 18px; height: 18px; border-radius: 50%;
-          vertical-align: -4px; margin-right: 6px; box-shadow: inset 0 0 0 1px rgba(0,0,0,.08); }
 .addr { font-family: "Source Code Pro", ui-monospace, monospace; font-size: .82rem; }
 .you { font-size: .68rem; font-weight: 600; color: var(--ink); background: var(--soft);
        border-radius: 4px; padding: 1px 6px; margin-left: 6px; }
@@ -246,11 +243,55 @@ h1 { font-size: 2.3rem !important; padding: 0 !important; }
 
 @st.cache_resource
 def get_chain() -> Blockchain:
-    """Tüm tarayıcı sekmeleri aynı Blockchain nesnesini paylaşır."""
-    return Blockchain(LEDGER_PATH)
+    """Tüm tarayıcı sekmeleri aynı Blockchain nesnesini paylaşır.
+    Defter yüklenirken kriptografi + ihale kurallarıyla baştan doğrulanır."""
+    return Blockchain(LEDGER_PATH, rule_check=validate_rules)
 
 
-chain = get_chain()
+def ledger_signature():
+    try:
+        stat = os.stat(LEDGER_PATH)
+        return (stat.st_mtime_ns, stat.st_size)
+    except FileNotFoundError:
+        return None
+
+
+@st.fragment(run_every=2)
+def ledger_watch():
+    """Hata ekranında: defter dosyası yeniden değişirse (düzeltildi, seed.py) sayfayı yeniden dene."""
+    if ledger_signature() != st.session_state.broken_signature:
+        st.rerun()
+
+
+def show_chain_error(error: InvalidChainError) -> None:
+    # Bozuk zincir üzerinde ihale sonucu hesaplanmaz; düğüm çalışmayı reddeder
+    st.error("**Defter doğrulanamadı.** `ledger.json` dosyası değiştirilmiş ya da kurallara aykırı "
+             "işlem içeriyor; bu yüzden uygulama bu zinciri kabul etmiyor.")
+    for report in error.reports:
+        st.markdown(f"- **Blok #{report['index']}:** {', '.join(report['errors'])}")
+    st.session_state.broken_signature = ledger_signature()
+    ledger_watch()
+    st.stop()
+
+
+try:
+    chain = get_chain()
+except InvalidChainError as error:
+    show_chain_error(error)
+# Defter dosyası dışarıdan değiştiyse yeniden okunur ve baştan doğrulanır
+load_error = chain.reload_if_changed()
+if load_error is not None:
+    show_chain_error(load_error)
+st.session_state.chain_version = chain.version
+
+
+def chain_guard() -> None:
+    """Otomatik yenilenen parçaların başında çağrılır: defter dışarıdan değiştiyse
+    ya da bozulduysa yalnızca parçayı değil tüm sayfayı yeniden çizer."""
+    if chain.reload_if_changed() is not None or st.session_state.chain_version != chain.version:
+        st.rerun()
+
+
 AUDIT = st.query_params.get("audit") == "1"
 
 # Her sekmenin cüzdanı ve gizli notları yalnızca o sekmenin oturumunda tutulur
@@ -282,17 +323,11 @@ def short(address: str) -> str:
     return f"{address[:6]}…{address[-4:]}" if address else "-"
 
 
-def avatar(address: str) -> str:
-    """Adresten türetilen küçük renkli simge (cüzdanlarda yaygın 'identicon' yaklaşımı)."""
-    digest = hashlib.sha256(address.encode()).digest()
-    h1, h2 = digest[0] * 360 // 256, digest[1] * 360 // 256
-    return (f'<span class="avatar" style="background: linear-gradient(135deg, '
-            f'hsl({h1} 45% 62%), hsl({h2} 50% 38%))"></span>')
-
-
 def who(address: str, me: str = None) -> str:
+    """Kısaltılmış adres + 'Göster' düğmesi; açılınca tam adres görünür (hx ile aynı yapı)."""
     you = '<span class="you">Siz</span>' if me and address == me else ""
-    return f'{avatar(address)}<span class="addr" title="{address}">{short(address)}</span>{you}'
+    return (f'<details class="hx"><summary title="Tam adresi göster"><span class="addr short">{short(address)}</span>'
+            f'</summary><div class="hx-full"><span class="mono sel">{address}</span></div></details>{you}')
 
 
 def hx(value: str, n: int = 12, extra: str = "") -> str:
@@ -416,6 +451,7 @@ def auto_reveal() -> bool:
 @st.fragment(run_every=2)
 def auto_reveal_worker():
     """Hangi sayfada olunursa olunsun iki saniyede bir açılması gereken mühür var mı diye bakar."""
+    chain_guard()
     if auto_reveal():
         st.rerun()
 
@@ -633,6 +669,7 @@ def auction_card(auction: dict, me):
 
 @st.fragment(run_every=2)
 def auction_grid(phase_filter):
+    chain_guard()
     auctions = sorted(get_auctions().values(), key=lambda a: a["created_at"], reverse=True)
     visible = [a for a in auctions if phase_filter is None or a["phase"] == phase_filter]
     if not auctions:
@@ -652,6 +689,7 @@ def auction_grid(phase_filter):
 
 @st.fragment(run_every=2)
 def home_stats():
+    chain_guard()
     auctions = get_auctions().values()
     active = sum(1 for a in auctions if a["phase"] != CLOSED)
     sealed = sum(len(a["commits"]) for a in auctions)
@@ -712,6 +750,7 @@ def phase_guard(auction: dict) -> None:
 
 @st.fragment(run_every=2)
 def detail_summary(auction_id: str):
+    chain_guard()
     auction = get_auctions()[auction_id]
     phase_guard(auction)
     md(steps_html(auction))
@@ -739,6 +778,7 @@ def detail_summary(auction_id: str):
 
 @st.fragment(run_every=2)
 def bid_history(auction_id: str):
+    chain_guard()
     auction = get_auctions()[auction_id]
     phase_guard(auction)
     me = my_address()
@@ -1011,8 +1051,9 @@ def blocks_table(blocks: list):
 
 @st.fragment(run_every=2)
 def explorer_live():
+    chain_guard()
     blocks = chain.get_blocks()
-    reports = validate_blocks(blocks, chain.difficulty)
+    reports = validate_blocks(blocks, chain.difficulty, validate_rules)
     valid = all(r["ok"] for r in reports)
     tx_count = sum(len(b.transactions) for b in blocks)
     state = ('<span style="color:var(--green)">Doğrulandı</span>' if valid
@@ -1080,7 +1121,7 @@ def tamper_panel():
     with right:
         if not run:
             st.markdown("##### Mevcut zincir")
-            reports = validate_blocks(blocks, chain.difficulty)
+            reports = validate_blocks(blocks, chain.difficulty, validate_rules)
             md(chain_strip(blocks, reports))
             return
         try:
@@ -1094,7 +1135,7 @@ def tamper_panel():
         if remine:
             target.merkle_root = target.compute_merkle_root()
             target.mine(chain.difficulty)
-        reports = validate_blocks(tampered, chain.difficulty)
+        reports = validate_blocks(tampered, chain.difficulty, validate_rules)
         if all(r["ok"] for r in reports):
             st.success("Veri değiştirilmedi; zincir geçerli.")
         else:
